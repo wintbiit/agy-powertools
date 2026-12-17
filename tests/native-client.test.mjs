@@ -2732,3 +2732,97 @@ test('executionState ignores only generation errors known to precede the active 
   assert.equal(errorFor([]), 'HTTP 429');
   assert.equal(errorFor(undefined), 'HTTP 429');
 });
+
+test('sessionStateSnapshot extracts protobuf-safe rc~ snapshots and decodes encoded ~ routes', () => {
+  const convId = 'rc~wintbit-starlit-aurora~remote-99';
+  const baseSec = 1_795_600_000n;
+  const state = {
+    conversationId: convId,
+    status: 1,
+    numTotalSteps: 3128n,
+    contextWindowUsage: {
+      estimatedTokensUsed: 136212n,
+      maxContextTokens: '512000',
+      estimatedAfterCompaction: 19000,
+      tokenGroups: [
+        { label: 'Mcp Tools', numTokens: 4500n },
+        { label: 'Chat Messages', numTokens: '131712' }
+      ]
+    },
+    turns: [
+      { startStepIndex: 3120, revision: 2n, startTimeMs: baseSec * 1000n }
+    ],
+    trajectorySlice: {
+      stepsSlice: { startIndex: 3120 },
+      generatorMetadatasInSlice: [
+        {
+          stepIndices: [3121n],
+          executionId: 'exec-1',
+          plannerConfig: { modelName: 'gemini-4-neon-xhigh', planModel: 1535 }
+        }
+      ],
+      stepsInSlice: [
+        {
+          step: { case: 'userInput', value: { items: [{ item: { case: 'text', value: 'Hello remote world' } }] } },
+          status: 3,
+          metadata: { createdAt: { seconds: baseSec, nanos: 0 } }
+        },
+        {
+          step: {
+            case: 'plannerResponse',
+            value: {
+              response: 'A very long body that should not be serialized in full',
+              toolCalls: [{ name: 'run_command' }]
+            }
+          },
+          status: 3,
+          metadata: {
+            generatorModel: 1535,
+            createdAt: { seconds: baseSec, nanos: 500_000_000 },
+            viewableAt: { seconds: baseSec + 1n, nanos: 500_000_000 },
+            finishedGeneratingAt: { seconds: baseSec + 3n, nanos: 500_000_000 },
+            modelUsage: {
+              model: 1535,
+              apiProvider: 24,
+              inputTokens: 4212n,
+              outputTokens: 400n,
+              thinkingOutputTokens: 120n,
+              responseOutputTokens: 280n,
+              cacheReadTokens: '132000',
+              cacheWriteTokens: 0n
+            }
+          }
+        }
+      ]
+    }
+  };
+  const value = { cascadeContext: { state: { agentStateProvider: { getState: () => state } } } };
+  const element = { '__reactFiber$fixture': { tag: 10, type: {}, memoizedProps: { value }, return: null } };
+  const context = vm.createContext({
+    location: { pathname: '/c/rc%7Ewintbit-starlit-aurora%7Eremote-99' },
+    document: { querySelector: () => element, querySelectorAll: () => [element] }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // Verify JSON serialization succeeds (no remaining BigInts) and route decoding works
+  assert.equal(adapter.sessionStateSnapshot('other-id'), null);
+  const snap = JSON.parse(JSON.stringify(adapter.sessionStateSnapshot(convId)));
+  assert.equal(snap.conversationId, convId);
+  assert.equal(snap.totalStepCount, 3128);
+  assert.equal(snap.contextWindowUsage.estimatedTokensUsed, 136212);
+  assert.equal(snap.contextWindowUsage.maxContextTokens, 512000);
+  assert.deepEqual(snap.contextWindowUsage.tokenGroups, [
+    { label: 'Mcp Tools', numTokens: 4500 },
+    { label: 'Chat Messages', numTokens: 131712 }
+  ]);
+  assert.equal(snap.generatorMetadatas[0].plannerModelName, 'gemini-4-neon-xhigh');
+  assert.equal(snap.steps[1].hasResponse, true);
+  assert.equal(snap.steps[1].toolCallCount, 1);
+  assert.equal(snap.steps[1].metadata.createdMs, Number(baseSec) * 1000 + 500);
+  assert.equal(snap.steps[1].metadata.viewableMs, Number(baseSec) * 1000 + 1500);
+  assert.equal(snap.steps[1].metadata.finishedMs, Number(baseSec) * 1000 + 3500);
+  assert.equal(snap.steps[1].metadata.modelUsage.cacheReadTokens, 132000);
+  assert.equal('response' in snap.steps[1], false);
+});
+
