@@ -5808,6 +5808,9 @@ test('PR #166 autoAllow, PR #172 sidebarRunningGroupKeepUnread, PR #175 betaSide
   assert.ok(ui.find(tree, 'agy-setting-row-sidebarRunningGroupKeepUnread'), 'Keep unread toggle appears when sidebarRunningGroup is ON');
   ui.find(tree, 'agy-setting-sidebarRunningGroupKeepUnread').props.onCheckedChange(true);
   assert.deepEqual({ ...changes.at(-1) }, { sidebarRunningGroupKeepUnread: true });
+  assert.ok(ui.find(tree, 'agy-setting-row-isolateSidebarFilterPerWindow'));
+  ui.find(tree, 'agy-setting-isolateSidebarFilterPerWindow').props.onCheckedChange(true);
+  assert.deepEqual({ ...changes.at(-1) }, { isolateSidebarFilterPerWindow: true });
 
   // 2. PR #166: autoAllow toggle + subordinate scope & Turbo-only controls under Stats & Chat
   ui.find(tree, 'agy-settings-cat-features').props.onClick();

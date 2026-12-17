@@ -2732,3 +2732,137 @@ test('executionState ignores only generation errors known to precede the active 
   assert.equal(errorFor([]), 'HTTP 429');
   assert.equal(errorFor(undefined), 'HTTP 429');
 });
+
+test('isolateSidebarFilterPerWindow isolates projectsFilterBy per window and restores cleanly on disable/dispose', () => {
+  const clientCode = readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8');
+  const makeSessionStorage = initial => {
+    const map = new Map(Object.entries(initial || {}));
+    return {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)); },
+      removeItem: k => { map.delete(k); },
+      dump: () => Object.fromEntries(map)
+    };
+  };
+  const makeHarness = ({ initialSession = {}, notifyImpl } = {}) => {
+    const globalStore = { projectsFilterBy: { groupBy: 'project', status: 'all' }, pinnedProjectIds: '["p1"]' };
+    const calls = { store: [], remove: [], notify: [] };
+    const origGet = (k, fallback) => (Object.hasOwn(globalStore, k) ? globalStore[k] : fallback);
+    const origStore = (k, v) => { calls.store.push([k, v]); globalStore[k] = v; };
+    const origRemove = k => { calls.remove.push(k); delete globalStore[k]; };
+    const origNotify = notifyImpl || (changes => {
+      if (changes && typeof changes === 'object' && !(changes instanceof Set) && !(changes instanceof Map) && !Array.isArray(changes)) {
+        Object.keys(changes);
+      }
+      calls.notify.push(changes);
+    });
+    const ss = { get: origGet, store: origStore, remove: origRemove, notify: origNotify };
+    const sessionStorage = makeSessionStorage(initialSession);
+    const element = { '__reactFiber$fixture': { tag: 10, memoizedProps: { value: { core: { storageService: ss } } }, return: null } };
+    const context = vm.createContext({ sessionStorage, document: { querySelector: () => element, querySelectorAll: () => [element] } });
+    vm.runInContext(clientCode, context);
+    return { adapter: context.__agyNativeAdapter, ss, globalStore, calls, sessionStorage, origGet, origStore, origRemove, origNotify };
+  };
+
+  // 1. Default off leaves storageService untouched
+  {
+    const h = makeHarness();
+    assert.equal(h.ss.get, h.origGet);
+    assert.equal(h.ss.store, h.origStore);
+    h.ss.store('projectsFilterBy', { groupBy: 'none' });
+    assert.deepEqual(h.calls.store, [['projectsFilterBy', { groupBy: 'none' }]]);
+  }
+
+  // 2. Opt-in isolates projectsFilterBy get/store/remove/notify while passing unrelated keys through
+  {
+    const h = makeHarness();
+    h.adapter.setIsolateSidebarFilterPerWindow(true);
+    assert.notEqual(h.ss.get, h.origGet);
+    assert.notEqual(h.ss.store, h.origStore);
+    assert.notEqual(h.ss.remove, h.origRemove);
+    assert.notEqual(h.ss.notify, h.origNotify);
+
+    // First read inherits global initial filter
+    assert.deepEqual(JSON.parse(JSON.stringify(h.ss.get('projectsFilterBy'))), { groupBy: 'project', status: 'all' });
+
+    // Local store updates sessionStorage + local subscribers without calling orig.store
+    h.ss.store('projectsFilterBy', { groupBy: 'none', status: 'running' });
+    assert.deepEqual(h.calls.store, []);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.globalStore.projectsFilterBy)), { groupBy: 'project', status: 'all' });
+    assert.deepEqual(JSON.parse(JSON.stringify(h.ss.get('projectsFilterBy'))), { groupBy: 'none', status: 'running' });
+    assert.equal(h.calls.notify.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.calls.notify[0])), { projectsFilterBy: { groupBy: 'none', status: 'running' } });
+    assert.deepEqual(JSON.parse(h.sessionStorage.dump()['agy-powertools:window-projectsFilterBy']), {
+      hasValue: true,
+      value: { groupBy: 'none', status: 'running' }
+    });
+
+    // Unrelated keys still pass straight through
+    h.ss.store('pinnedProjectIds', '["p1","p2"]');
+    assert.deepEqual(h.calls.store, [['pinnedProjectIds', '["p1","p2"]']]);
+    assert.equal(h.ss.get('pinnedProjectIds'), '["p1","p2"]');
+
+    // Cross-window notifications drop projectsFilterBy across shapes while preserving mixed keys
+    h.calls.notify.length = 0;
+    h.ss.notify({ projectsFilterBy: { groupBy: 'project' } });
+    assert.equal(h.calls.notify.length, 0);
+    h.ss.notify({ projectsFilterBy: { groupBy: 'project' }, pinnedProjectIds: '["p9"]' });
+    assert.deepEqual(JSON.parse(JSON.stringify(h.calls.notify.at(-1))), { pinnedProjectIds: '["p9"]' });
+    h.ss.notify(['projectsFilterBy']);
+    assert.equal(h.calls.notify.length, 1);
+    h.ss.notify(['projectsFilterBy', 'otherKey']);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.calls.notify.at(-1))), ['otherKey']);
+    h.ss.notify(new Set(['projectsFilterBy']));
+    assert.equal(h.calls.notify.length, 2);
+    h.ss.notify(new Set(['projectsFilterBy', 'otherKey']));
+    assert.deepEqual([...h.calls.notify.at(-1)], ['otherKey']);
+    h.ss.notify(new Map([['projectsFilterBy', 1]]));
+    assert.equal(h.calls.notify.length, 3);
+    h.ss.notify(new Map([['projectsFilterBy', 1], ['otherKey', 2]]));
+    assert.deepEqual(JSON.parse(JSON.stringify(Object.fromEntries(h.calls.notify.at(-1).entries()))), { otherKey: 2 });
+
+    // Local remove clears window override without touching global store
+    h.ss.remove('projectsFilterBy');
+    assert.deepEqual(h.calls.remove, []);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.globalStore.projectsFilterBy)), { groupBy: 'project', status: 'all' });
+    assert.equal(h.ss.get('projectsFilterBy', 'FALLBACK'), 'FALLBACK');
+
+    // Disabling setting / disabling runtime restores original methods and notifies global state
+    h.calls.notify.length = 0;
+    h.adapter.setIsolateSidebarFilterPerWindow(false);
+    assert.equal(h.ss.get, h.origGet);
+    assert.equal(h.ss.store, h.origStore);
+    assert.equal(h.ss.remove, h.origRemove);
+    assert.equal(h.ss.notify, h.origNotify);
+    assert.equal(h.calls.notify.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.ss.get('projectsFilterBy'))), { groupBy: 'project', status: 'all' });
+
+    // Re-enable -> setEnabled(false) -> re-enable -> dispose()
+    h.adapter.setIsolateSidebarFilterPerWindow(true);
+    assert.notEqual(h.ss.get, h.origGet);
+    h.adapter.setEnabled(false);
+    assert.equal(h.ss.get, h.origGet);
+    h.adapter.setEnabled(true);
+    assert.notEqual(h.ss.get, h.origGet);
+    h.adapter.dispose();
+    assert.equal(h.ss.get, h.origGet);
+    assert.equal(h.ss.store, h.origStore);
+    assert.equal(h.ss.remove, h.origRemove);
+    assert.equal(h.ss.notify, h.origNotify);
+  }
+
+  // 3. Reloading a window with saved sessionStorage restores local filter and detects Set-based notify
+  {
+    const setNotifies = [];
+    const h = makeHarness({
+      initialSession: { 'agy-powertools:window-projectsFilterBy': JSON.stringify({ hasValue: true, value: { groupBy: 'none' } }) },
+      notifyImpl: changes => {
+        if (!changes.has('other')) setNotifies.push([...changes]);
+      }
+    });
+    h.adapter.setIsolateSidebarFilterPerWindow(true);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.ss.get('projectsFilterBy'))), { groupBy: 'none' });
+    assert.deepEqual(setNotifies, [['projectsFilterBy']]);
+  }
+});
+

@@ -19345,3 +19345,34 @@ test('Issue #654: keepOverviewOpen skips auto-opening Overview in overlay/dropdo
     p.context.__agyPowertools?.dispose?.();
   }
 });
+
+test('isolateSidebarFilterPerWindow wires options and enabled state to __agyNativeAdapter.setIsolateSidebarFilterPerWindow', async () => {
+  const p = page(true);
+  const calls = [];
+  p.context.__agyNativeAdapter.setIsolateSidebarFilterPerWindow = val => calls.push(val);
+  const settings = { enabled: true, isolateSidebarFilterPerWindow: false };
+  p.context.__agyInitialSettings = settings;
+  let change;
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPanels = env => { change = env.change; return { Page: () => null, Sidebar: () => null, dispose() {} }; };
+  p.context.__agyPowertoolsHost = raw => {
+    const { id, method, settings: patch } = JSON.parse(raw);
+    if (method === 'settings.set') Object.assign(settings, patch);
+    queueMicrotask(() => p.context.__agyPowertoolsReceive?.(id, { ...settings }));
+  };
+  vm.runInContext(source, p.context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1), false);
+
+  await change({ isolateSidebarFilterPerWindow: true });
+  assert.equal(calls.at(-1), true);
+
+  await change({ enabled: false });
+  assert.equal(calls.at(-1), false);
+
+  await change({ enabled: true });
+  assert.equal(calls.at(-1), true);
+
+  p.context.__agyPowertools?.dispose?.();
+});
+
