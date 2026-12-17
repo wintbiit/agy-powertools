@@ -2315,3 +2315,27 @@ test('Issue #534: an unreadable settings file never gets overwritten with defaul
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('isolateSidebarFilterPerWindow defaults false, validates booleans, and stays portable across export/import', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-settings-window-filter-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createSettingsStore(dir);
+  assert.equal(DEFAULT_SETTINGS.isolateSidebarFilterPerWindow, false);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('isolateSidebarFilterPerWindow'), false);
+  assert.equal(store.get().isolateSidebarFilterPerWindow, false);
+  assert.equal(store.set({ isolateSidebarFilterPerWindow: true }).isolateSidebarFilterPerWindow, true);
+  assert.equal(createSettingsStore(dir).get().isolateSidebarFilterPerWindow, true);
+  for (const bad of ['yes', 1, null]) {
+    assert.throws(() => store.set({ isolateSidebarFilterPerWindow: bad }), /设置/);
+  }
+  const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.20.8' });
+  assert.equal(exported.settings.isolateSidebarFilterPerWindow, true);
+  const imported = sanitizeImportedSettings({
+    format: SETTINGS_EXPORT_FORMAT,
+    schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+    settings: { isolateSidebarFilterPerWindow: true }
+  });
+  assert.deepEqual(imported.patch, { isolateSidebarFilterPerWindow: true });
+  assert.equal(store.reset().isolateSidebarFilterPerWindow, false);
+});
+
