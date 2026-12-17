@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { createNativeDeclarationCache } from '../lib/native-cache.mjs';
-import { CDP_REPLY_CHUNK_CHARS, NATIVE_BUNDLE_CHUNK_CHARS, STATE_RECENT_SPEED_LIMIT, compactStateForRenderer, connectCdp, fetchBundleFromPage, pricedSession, sendHostReply, startNativeIntegration } from '../lib/native-host.mjs';
+import { CDP_REPLY_CHUNK_CHARS, NATIVE_BUNDLE_CHUNK_CHARS, STATE_RECENT_SPEED_LIMIT, compactStateForRenderer, connectCdp, fetchBundleFromPage, isHubTarget, pricedSession, sendHostReply, startNativeIntegration } from '../lib/native-host.mjs';
 
 import { DEFAULT_SETTINGS, exportSettingsPayload } from '../lib/settings.mjs';
 
@@ -1693,3 +1693,117 @@ test('WSL revealUri validates before requesting host fallback and keeps SSH bloc
   });
   for (const method of ['file.revealUri', 'file.reveal']) assert.match((await ssh.rpc(method, uri)).error, /SSH/);
 });
+
+test('isHubTarget and state/turn.toolDetails RPC support rc~ remote environment sessions while preserving local file precedence', async t => {
+  assert.equal(isHubTarget({ type: 'page', url: 'https://127.0.0.1:54999/c/rc~wintbit-starlit-aurora~abc-123', title: '' }), true);
+  assert.equal(isHubTarget({ type: 'page', url: 'https://127.0.0.1:54999/c/rc%7Ewintbit-starlit-aurora%7Eabc-123', title: '' }), true);
+  assert.equal(isHubTarget({ type: 'page', url: 'https://127.0.0.1:54999/c/rc~env~..', title: '' }), false);
+
+  const prevAppDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-host-rc-appdata-'));
+  process.env.ANTIGRAVITY_APP_DATA_DIR = appDataDir;
+  t.after(() => {
+    if (prevAppDataDir === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppDataDir;
+    rmSync(appDataDir, { recursive: true, force: true });
+  });
+
+  let diskParserCalls = 0;
+  const { rpc } = await startHost(t, {
+    evaluateProbe: () => ({ result: { value: { isHub: true } } }),
+    options: {
+      parseSessionData: (cid) => {
+        diskParserCalls++;
+        return {
+          conversationId: cid,
+          modelName: 'FromDisk',
+          contextWindow: { usedTokens: 123, maxTokens: 1000, usedPercent: 12.3, categories: [] },
+          telemetry: { turnCount: 1, stepCount: 1, totalTokens: 123 },
+          turns: [],
+          requests: [],
+          errors: []
+        };
+      }
+    }
+  });
+
+  const convId = 'rc~wintbit-starlit-aurora~remote-rpc-1';
+  const baseMs = Date.parse('2026-12-17T06:00:00.000Z');
+  const makeSnap = tokensOut => ({
+    conversationId: convId,
+    status: 1,
+    totalStepCount: 10,
+    sliceStartIndex: 8,
+    contextWindowUsage: {
+      estimatedTokensUsed: 136212,
+      maxContextTokens: 512000,
+      tokenGroups: [
+        { label: 'Mcp Tools', numTokens: 4500 },
+        { label: 'Chat Messages', numTokens: 131712 }
+      ]
+    },
+    turns: [{ startStepIndex: 8, revision: 1, startTimeMs: baseMs }],
+    generatorMetadatas: [{ stepIndices: [9], plannerModelName: 'gemini-4-neon-xhigh', planModel: 1535 }],
+    steps: [
+      { stepIndex: 8, case: 'userInput', status: 3, promptTitle: 'Check rc~ stats', metadata: { createdMs: baseMs } },
+      {
+        stepIndex: 9,
+        case: 'plannerResponse',
+        status: 3,
+        hasResponse: true,
+        metadata: {
+          generatorModel: 1535,
+          createdMs: baseMs + 100,
+          viewableMs: baseMs + 900,
+          finishedMs: baseMs + 2900,
+          completedMs: baseMs + 2900,
+          modelUsage: {
+            model: 1535,
+            apiProvider: 24,
+            inputTokens: 4212,
+            cacheReadTokens: 132000,
+            outputTokens: tokensOut
+          }
+        }
+      }
+    ]
+  });
+
+  const first = await rpc('state', undefined, { conversationId: convId, clientSnapshot: makeSnap(400) });
+  assert.equal(first.conversationId, convId);
+  assert.equal(first.modelName, 'Gemini 4 Neon (XHigh)');
+  assert.equal(first.contextWindow.usedTokens, 136212);
+  assert.equal(first.contextWindow.usedPercent, 26.6);
+  assert.equal(first.telemetry.outputTokens, 400);
+  assert.equal(first.telemetry.cacheHitPercent, 96.9);
+  assert.equal(first.telemetry.lastTtftMs, 800);
+  assert.equal(first.telemetry.tps, 200);
+  assert.equal(first.turns[0].durationMs, 2900);
+  assert.equal(diskParserCalls, 0);
+
+  // knownRev deduplication returns unchanged when snapshot fingerprint is identical
+  const dedup = await rpc('state', undefined, { conversationId: convId, knownRev: first.stateRev, clientSnapshot: makeSnap(400) });
+  assert.deepEqual(dedup, { unchanged: true, conversationId: convId, stateRev: first.stateRev });
+
+  // Updated snapshot invalidates cache and refreshes stateRev + telemetry
+  const second = await rpc('state', undefined, { conversationId: convId, knownRev: first.stateRev, clientSnapshot: makeSnap(600) });
+  assert.notEqual(second.stateRev, first.stateRev);
+  assert.equal(second.telemetry.outputTokens, 600);
+
+  // turn.toolDetails handles rc~ gracefully without INVALID_CONVERSATION_ID
+  const details = await rpc('turn.toolDetails', undefined, { conversationId: convId, stepIndexStart: 0 });
+  assert.deepEqual(details, { toolGroups: [] });
+
+  // Local conversation with real files on disk ignores clientSnapshot and uses disk parser
+  const localCid = 'local-conv-with-files';
+  const logsDir = join(appDataDir, 'brain', localCid, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  writeFileSync(join(logsDir, 'transcript.jsonl'), '{}\n');
+  const localRes = await rpc('state', undefined, {
+    conversationId: localCid,
+    clientSnapshot: { ...makeSnap(400), conversationId: localCid }
+  });
+  assert.equal(localRes.modelName, 'FromDisk');
+  assert.equal(diskParserCalls, 1);
+});
+

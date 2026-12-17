@@ -19345,3 +19345,144 @@ test('Issue #654: keepOverviewOpen skips auto-opening Overview in overlay/dropdo
     p.context.__agyPowertools?.dispose?.();
   }
 });
+
+test('rc~ remote environment routes decode ~/%7E, attach clientSnapshot in state RPC, and render composer ring and speed stats', async () => {
+  const convId = 'rc~wintbit-starlit-aurora~conv-77';
+  const p = page(true, { pathname: '/c/rc%7Ewintbit-starlit-aurora%7Econv-77' });
+  const rootMounts = new Map();
+  const renderedByKind = new Map();
+  const makeBox = extra => {
+    const el = { children: [], firstChild: null, nextSibling: null, dataset: {}, style: {}, ...extra };
+    el.insertBefore = (node, ref = null) => {
+      node.parentElement = el;
+      const idx = ref ? el.children.indexOf(ref) : -1;
+      if (idx >= 0) el.children.splice(idx, 0, node);
+      else el.children.push(node);
+      el.firstChild = el.children[0] || null;
+      return node;
+    };
+    return el;
+  };
+  const mainCard = makeBox({ cid: convId });
+  const mainFooter = makeBox({});
+  const flexRow = makeBox({});
+  mainCard.insertBefore(mainFooter);
+  mainFooter.insertBefore(flexRow);
+  const model = makeBox({
+    textContent: 'Gemini 4 Neon',
+    parentElement: flexRow,
+    closest: sel => sel === '.surface-composer-card' ? mainCard : sel === '.agy-composer-footer' ? mainFooter : null
+  });
+  mainCard.querySelector = sel => sel === '[data-testid="model-selector-trigger"]' ? model : null;
+  p.document.querySelectorAll = sel => {
+    if (sel === '[data-testid="model-selector-trigger"]') return [model];
+    if (sel === '.surface-composer-card') return [mainCard];
+    return [];
+  };
+  p.context.getComputedStyle = () => ({ display: 'flex' });
+  p.context.React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    Fragment: 'fragment',
+    useRef: init => ({ current: init }),
+    useId: () => ':rc1:',
+    useState: init => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: fn => { fn(); },
+    useSyncExternalStore: (_, getSnap) => getSnap()
+  };
+  p.context.HC = ({ children }) => children;
+  p.context.IC = ({ children }) => children;
+  p.context.JC = ({ children, ...props }) => ({ type: 'div', props, children });
+  p.context.KC = ({ children }) => children;
+  p.context.Uy = 'button';
+  p.context.k0 = 'div';
+  p.context.dq = 'icon';
+  p.context.ReactDOM = {
+    createRoot(mount) {
+      const kind = mount.dataset?.agyPowertoolsRoot;
+      rootMounts.set(kind, mount);
+      return {
+        render(tree) { renderedByKind.set(kind, tree); },
+        unmount() { if (rootMounts.get(kind) === mount) rootMounts.delete(kind); }
+      };
+    }
+  };
+  p.context.__agyNativeAdapter.wrap = el => el;
+  p.context.__agyNativeAdapter.composerCascadeId = el => el?.cid || '';
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPanels = () => ({ Page: () => null, Sidebar: () => null, dispose() {} });
+
+  const snapshotPayload = {
+    conversationId: convId,
+    status: 1,
+    contextWindowUsage: {
+      estimatedTokensUsed: 136212,
+      maxContextTokens: 512000,
+      tokenGroups: [{ label: 'Mcp Tools', numTokens: 4500 }, { label: 'Chat Messages', numTokens: 131712 }]
+    },
+    turns: [{ startStepIndex: 0, startTimeMs: 1_795_600_000_000 }],
+    generatorMetadatas: [{ stepIndices: [1], plannerModelName: 'gemini-4-neon-xhigh', planModel: 1535 }],
+    steps: []
+  };
+  p.context.__agyNativeAdapter.sessionStateSnapshot = cid => (cid === convId ? snapshotPayload : null);
+
+  const stateRequests = [];
+  const curSettings = { enabled: true, language: 'zh-CN', contextRing: true, speedStats: true };
+  p.context.__agyInitialSettings = { ...curSettings };
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    if (req.method === 'state') stateRequests.push(req);
+    queueMicrotask(() => {
+      if (req.method === 'settings.get') p.context.__agyPowertoolsReceive(req.id, { ...curSettings });
+      else if (req.method === 'state') {
+        p.context.__agyPowertoolsReceive(req.id, {
+          conversationId: req.conversationId,
+          stateRev: 1,
+          settings: { ...curSettings },
+          modelName: 'Gemini 4 Neon (XHigh)',
+          contextWindow: { usedPercent: 26.6, usedTokens: 136212, maxTokens: 512000, categories: [] },
+          telemetry: { turnCount: 1, stepCount: 2, totalTokens: 136612, latestTps: 142.5, tps: 142.5, requestCount: 1, errorCount: 0, toolCount: 0 },
+          progress: { status: 'complete', tasks: [] },
+          turns: [{ turnNumber: 1, stepIndexStart: 0, stepIndexEnd: 1, durationMs: 4200, status: 'complete', shortModel: 'Neon' }],
+          requests: []
+        });
+      } else {
+        p.context.__agyPowertoolsReceive(req.id, {});
+      }
+    });
+  };
+
+  vm.runInContext(source, p.context);
+  await new Promise(r => setTimeout(r, 40));
+
+  try {
+    assert.equal(stateRequests.length >= 1, true);
+    assert.equal(stateRequests[0].conversationId, convId);
+    assert.deepEqual(stateRequests[0].clientSnapshot, snapshotPayload);
+
+    const renderTree = node => {
+      if (!node || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map(renderTree);
+      if (typeof node.type === 'function') return renderTree(node.type({ ...node.props, children: node.children }));
+      return { ...node, children: (Array.isArray(node.children) ? node.children : [node.children]).map(renderTree) };
+    };
+    const collectText = node => {
+      if (node == null || typeof node === 'boolean') return '';
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(collectText).join(' ');
+      return collectText(node.children);
+    };
+    const findById = (node, id) => {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) { for (const x of node) { const r = findById(x, id); if (r) return r; } return null; }
+      if (node.props?.['data-testid'] === id) return node;
+      return findById(node.children, id);
+    };
+
+    const ringTree = renderTree(renderedByKind.get('ring'));
+    assert.match(collectText(findById(ringTree, 'agy-context-ring-trigger')), /26\.6%/);
+    assert.match(collectText(findById(ringTree, 'agy-speed-stats-trigger')), /142\.5 tok\/s/);
+  } finally {
+    p.context.__agyPowertools?.dispose?.();
+  }
+});
+
